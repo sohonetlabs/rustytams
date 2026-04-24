@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Mock } from 'vitest';
 import {
-  buildTimerange, checkWebCodecsSupport, buildIngestFlowParams,
+  buildTimerange, buildTsOffset, checkWebCodecsSupport, buildIngestFlowParams,
   VIDEO_CODEC_OPTIONS, AUDIO_CODEC_OPTIONS,
   VIDEO_QUALITY_PRESETS, AUDIO_QUALITY_PRESETS,
   SEGMENT_DURATION_OPTIONS, KEYFRAME_INTERVAL_OPTIONS, FRAME_RATE_OPTIONS,
@@ -49,6 +49,26 @@ describe('buildTimerange', () => {
     expect(parsed.type).toBe('range');
     expect(nanosToSeconds(parsed.start!.nanos)).toBeCloseTo(3.5, 5);
     expect(nanosToSeconds(parsed.end!.nanos)).toBeCloseTo(9.25, 5);
+  });
+});
+
+// --- buildTsOffset ---
+
+describe('buildTsOffset', () => {
+  it('returns 0:0 for zero seconds', () => {
+    expect(buildTsOffset(0)).toBe('0:0');
+  });
+
+  it('returns whole seconds', () => {
+    expect(buildTsOffset(6)).toBe('6:0');
+  });
+
+  it('returns fractional seconds as nanoseconds', () => {
+    expect(buildTsOffset(6.5)).toBe('6:500000000');
+  });
+
+  it('returns large values', () => {
+    expect(buildTsOffset(100)).toBe('100:0');
   });
 });
 
@@ -161,7 +181,7 @@ describe('uploadObject', () => {
 });
 
 describe('registerSegment', () => {
-  let registerSegment: (flowId: string, objectId: string, timerange: string) => Promise<void>;
+  let registerSegment: (flowId: string, objectId: string, timerange: string, tsOffset?: string) => Promise<void>;
   let mockApiPost: Mock;
 
   beforeEach(async () => {
@@ -185,6 +205,21 @@ describe('registerSegment', () => {
       object_id: 'obj-1',
       timerange: '[0:0_6:0)',
     });
+  });
+
+  it('includes ts_offset when provided', async () => {
+    await registerSegment('flow-1', 'obj-2', '[6:0_12:0)', '6:0');
+    expect(mockApiPost).toHaveBeenCalledWith('/flows/flow-1/segments', {
+      object_id: 'obj-2',
+      timerange: '[6:0_12:0)',
+      ts_offset: '6:0',
+    });
+  });
+
+  it('omits ts_offset when not provided', async () => {
+    await registerSegment('flow-1', 'obj-3', '[0:0_6:0)');
+    const body = mockApiPost.mock.calls[0][1];
+    expect(body).not.toHaveProperty('ts_offset');
   });
 });
 
@@ -241,6 +276,49 @@ describe('uploadSegment', () => {
     expect(globalThis.fetch).toHaveBeenCalledWith('http://media/objects/obj-999', expect.objectContaining({
       method: 'PUT',
     }));
+  });
+
+  it('includes ts_offset for non-zero start times', async () => {
+    mockApiPost.mockResolvedValueOnce({
+      data: {
+        media_objects: [{
+          object_id: 'obj-888',
+          put_url: { url: 'http://media/objects/obj-888', 'content-type': 'video/mp2t' },
+        }],
+      },
+    });
+    mockApiPost.mockResolvedValueOnce({ data: null, status: 201 });
+    globalThis.fetch = vi.fn<Parameters<typeof fetch>, ReturnType<typeof fetch>>()
+      .mockResolvedValue({ ok: true, status: 201 } as Response);
+
+    await uploadSegment('flow-1', new Uint8Array([1, 2, 3]), 6, 12);
+
+    // register call should include ts_offset
+    expect(mockApiPost).toHaveBeenNthCalledWith(2, '/flows/flow-1/segments', {
+      object_id: 'obj-888',
+      timerange: '[6:0_12:0)',
+      ts_offset: '6:0',
+    });
+  });
+
+  it('omits ts_offset for zero start time', async () => {
+    mockApiPost.mockResolvedValueOnce({
+      data: {
+        media_objects: [{
+          object_id: 'obj-777',
+          put_url: { url: 'http://media/objects/obj-777', 'content-type': 'video/mp2t' },
+        }],
+      },
+    });
+    mockApiPost.mockResolvedValueOnce({ data: null, status: 201 });
+    globalThis.fetch = vi.fn<Parameters<typeof fetch>, ReturnType<typeof fetch>>()
+      .mockResolvedValue({ ok: true, status: 201 } as Response);
+
+    await uploadSegment('flow-1', new Uint8Array([1, 2, 3]), 0, 6);
+
+    // register call should NOT include ts_offset
+    const body = mockApiPost.mock.calls[1][1];
+    expect(body).not.toHaveProperty('ts_offset');
   });
 
   it('retries on failure and succeeds', async () => {
