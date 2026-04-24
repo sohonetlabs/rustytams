@@ -7,7 +7,7 @@
 import { apiGet, apiPost, apiPut, parsePagination } from './api.js';
 import { errorMessage } from './errors.js';
 import { buildSegmentsQuery } from './query.js';
-import { formatTimerangeStr, parseTimerange, NANOS_PER_SEC_NUM as NANOS_PER_SEC } from './timerange.js';
+import { formatTimerangeStr, formatTimestampStr, parseTimerange, NANOS_PER_SEC_NUM as NANOS_PER_SEC } from './timerange.js';
 import { buildTimerangeFromNanos } from './rational.js';
 import type {
   Flow,
@@ -325,10 +325,26 @@ export async function uploadObject(putUrl: string, bytes: ArrayBuffer | Uint8Arr
 }
 
 /**
- * Register a segment for a flow via POST /flows/{flowId}/segments.
+ * Build a ts_offset string from seconds.
+ * ts_offset tells consumers how to map media-internal PTS to the Flow timeline:
+ * segment_ts = media_object_ts + ts_offset
  */
-export async function registerSegment(flowId: string, objectId: string, timerange: string): Promise<void> {
-  await apiPost(`/flows/${flowId}/segments`, { object_id: objectId, timerange });
+export function buildTsOffset(seconds: number): string {
+  const nanos = BigInt(Math.round(seconds * NANOS_PER_SEC));
+  return formatTimestampStr(nanos);
+}
+
+/**
+ * Register a segment for a flow via POST /flows/{flowId}/segments.
+ * Includes ts_offset when the media object's internal timestamps don't
+ * match the segment's position on the Flow timeline.
+ */
+export async function registerSegment(flowId: string, objectId: string, timerange: string, tsOffset?: string): Promise<void> {
+  const body: Record<string, string> = { object_id: objectId, timerange };
+  if (tsOffset !== undefined) {
+    body.ts_offset = tsOffset;
+  }
+  await apiPost(`/flows/${flowId}/segments`, body);
 }
 
 /**
@@ -349,13 +365,16 @@ export async function uploadSegment(
   endSec: number,
 ): Promise<{ objectId: string }> {
   const timerange = buildTimerange(startSec, endSec);
+  // MediaBunny resets PTS to 0 for each segment, so ts_offset maps
+  // the 0-based internal timestamps to the correct Flow timeline position.
+  const tsOffset = startSec > 0 ? buildTsOffset(startSec) : undefined;
   let lastError: unknown;
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     try {
       const { objectId, putUrl, contentType } = await allocateObject(flowId);
       await uploadObject(putUrl, bytes, contentType);
-      await registerSegment(flowId, objectId, timerange);
+      await registerSegment(flowId, objectId, timerange, tsOffset);
       return { objectId };
     } catch (err) {
       lastError = err;
